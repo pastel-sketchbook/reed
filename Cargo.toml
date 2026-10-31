@@ -1,26 +1,26 @@
 [package]
 name = "reed"
-version = "0.6.2"
+version = "0.6.3"
 edition = "2024"
 rust-version = "1.95.0"
 description = "Terminal markdown viewer powered by libghostty-vt"
 license = "MIT"
 
 [dependencies]
-anyhow = "1.0.102"
-base64 = "0.22.1"
-clap = { version = "4.6.1", features = ["derive"] }
+anyhow = "1.0.104"
+base64 = "0.23.0"
+clap = { version = "4.6.4", features = ["derive"] }
 crossterm = "0.29.0"
 directories = "6.0.0"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 libghostty-vt = { git = "https://github.com/Uzaaft/libghostty-rs" }
-regex = "1.12.4"
-serde = { version = "1.0.228", features = ["derive"] }
+regex = "1.13.1"
+serde = { version = "1.0.229", features = ["derive"] }
 syntect = { version = "5.3.0", default-features = false, features = ["default-syntaxes", "default-themes", "regex-fancy", "yaml-load"] }
-termimad = "0.34.1"
+termimad = "0.35.1"
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
-toml = "1.1.2"
+toml = "1.1.4"
 unicode-width = "0.2.2"
 pulldown-cmark = "0.13.4"
 magika = { version = "1.1.0", optional = true }

@@ -1,7 +1,7 @@
 version: "3"
 env:
   PGM_NAME: reed
-  ZIG_PATH: /opt/homebrew/opt/zig@0.15/bin
+  ZIG_PATH: /opt/homebrew/opt/zig/bin
   MACOSX_DEPLOYMENT_TARGET: "14.0"
 tasks:
   default:

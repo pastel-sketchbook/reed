@@ -14,7 +14,7 @@ use crossterm::{
 };
 use libghostty_vt::render::{CellIterator, RowIterator};
 use libghostty_vt::screen::CellWide;
-use libghostty_vt::{RenderState, Terminal, TerminalOptions};
+use libghostty_vt::{RenderState, Terminal};
 use termimad::MadSkin;
 use tracing::{debug, warn};
 use unicode_width::UnicodeWidthStr;
@@ -1025,12 +1025,10 @@ pub fn run(
             };
 
             // Create the virtual terminal and feed rendered content.
-            let mut term = Terminal::new(TerminalOptions {
-                cols: inner_cols,
-                rows: content_rows,
-                max_scrollback,
-            })
-            .context("failed to create libghostty-vt terminal")?;
+            let mut term = Terminal::new(inner_cols, content_rows)
+                .context("failed to create libghostty-vt terminal")?;
+            term.set_scrollback_max_lines(Some(max_scrollback))
+                .context("failed to set scrollback limit")?;
             term.vt_write(ansi_text.as_bytes());
 
             // Map headings from markdown line numbers to VT row numbers
