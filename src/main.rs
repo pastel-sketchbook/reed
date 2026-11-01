@@ -14,6 +14,9 @@ use std::process::Command;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 
+/// Default maximum scrollback lines for the virtual terminal.
+const DEFAULT_MAX_SCROLLBACK: usize = 300_000;
+
 /// Terminal file viewer with syntax highlighting, powered by libghostty-vt.
 ///
 /// When invoked with no file argument, launches fzf as an interactive file
@@ -31,8 +34,8 @@ struct Cli {
     /// If omitted, launches fzf for interactive file picking.
     file: Option<PathBuf>,
 
-    /// Maximum scrollback lines (default: 100 000).
-    #[arg(long, default_value_t = 100_000)]
+    /// Maximum scrollback lines (default: 300 000).
+    #[arg(long, default_value_t = DEFAULT_MAX_SCROLLBACK)]
     max_scrollback: usize,
 
     /// Print rendered output to stdout instead of launching the interactive viewer.

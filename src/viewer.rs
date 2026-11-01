@@ -916,9 +916,13 @@ pub fn run(
         // Extract case citations once for precedent reference picker (the `r` key).
         let mut case_refs = input::extract_case_citations(&markdown_owned);
 
-        // Mutable scroll target — set by --line flag or fzf heading jump.
-        // Consumed on first use, then reset to None.
-        let mut goto_line = initial_line;
+        // Mutable scroll target — set by --line flag, fzf heading jumps, or
+        // scroll-position preservation across re-renders.  Consumed on first
+        // use, then reset to None.
+        // When no line is requested, open at the top of the document (like
+        // `less`): after `vt_write` the viewport sits at the bottom, so we
+        // must scroll it back up explicitly.
+        let mut goto_line = Some(initial_line.unwrap_or(1));
 
         // Persistent search state across inner-loop re-entries.
         let mut search = SearchState::new();
@@ -1029,6 +1033,13 @@ pub fn run(
                 .context("failed to create libghostty-vt terminal")?;
             term.set_scrollback_max_lines(Some(max_scrollback))
                 .context("failed to set scrollback limit")?;
+            // The library also enforces a default 10 KiB scrollback byte
+            // cap; without removing it, history pages are pruned long
+            // before the configured line limit and long documents can
+            // only be scrolled partway up. The line limit (`--max-scrollback`)
+            // remains the user-facing bound on memory.
+            term.set_scrollback_max_bytes(None)
+                .context("failed to remove scrollback byte limit")?;
             term.vt_write(ansi_text.as_bytes());
 
             // Map headings from markdown line numbers to VT row numbers
@@ -1102,6 +1113,13 @@ pub fn run(
                 LoopExit::Resize(new_cols, new_rows) => {
                     cols = new_cols;
                     rows = new_rows;
+                    // Preserve the scroll position across the re-render.
+                    // Row indices may shift when wrapping changes at the
+                    // new width, so this is approximate for content that
+                    // soft-wrapped differently.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let scroll_pos = term.scrollbar().map_or(0, |s| s.offset as usize);
+                    goto_line = Some(scroll_pos + 1);
                 }
                 LoopExit::GotoLine(line) => {
                     goto_line = Some(line);
@@ -1113,7 +1131,11 @@ pub fn run(
                 LoopExit::StartSearch => {
                     // Show the `/` prompt on the footer row and collect input.
                     let footer_row = content_rows + 1;
-                    if let Some(query) = input::search_prompt(
+                    // Capture the scroll position up front so it can be
+                    // restored if the search is cancelled or finds nothing.
+                    #[allow(clippy::cast_possible_truncation)]
+                    let scroll_offset = term.scrollbar().map_or(0, |s| s.offset as usize);
+                    match input::search_prompt(
                         &mut stdout,
                         footer_row,
                         cols,
@@ -1121,30 +1143,41 @@ pub fn run(
                         theme.bg,
                         theme.accent,
                     )? {
-                        search.query = query;
-                        search.find_matches(&ansi_text);
+                        Some(query) => {
+                            search.query = query;
+                            search.find_matches(&ansi_text);
 
-                        // Determine the current scroll position to find the
-                        // first match from the visible area.
-                        #[allow(clippy::cast_possible_truncation)]
-                        let scroll_offset = term.scrollbar().map_or(0, |s| s.offset as usize);
-                        let from_row = scroll_offset + 1; // 1-indexed
-
-                        if let Some(row) = search.first_match_from(from_row) {
-                            goto_line = Some(row);
+                            // Find the first match from the visible area
+                            // (1-indexed row of the current viewport top).
+                            let from_row = scroll_offset + 1;
+                            // No match (or none from here) — stay put; the
+                            // footer still shows the query result.
+                            goto_line = Some(search.first_match_from(from_row).unwrap_or(from_row));
+                        }
+                        None => {
+                            // Esc / empty query — stay at the current position.
+                            goto_line = Some(scroll_offset + 1);
                         }
                     }
-                    // No query or Esc — just redraw. The outer loop will
-                    // re-enter run_inner_loop with the current state.
                 }
                 LoopExit::NextMatch => {
                     if let Some(row) = search.next_match() {
                         goto_line = Some(row);
+                    } else {
+                        // No matches (e.g. `n` with no active search): stay put.
+                        #[allow(clippy::cast_possible_truncation)]
+                        let scroll_pos = term.scrollbar().map_or(0, |s| s.offset as usize);
+                        goto_line = Some(scroll_pos + 1);
                     }
                 }
                 LoopExit::PrevMatch => {
                     if let Some(row) = search.prev_match() {
                         goto_line = Some(row);
+                    } else {
+                        // No matches: stay put.
+                        #[allow(clippy::cast_possible_truncation)]
+                        let scroll_pos = term.scrollbar().map_or(0, |s| s.offset as usize);
+                        goto_line = Some(scroll_pos + 1);
                     }
                 }
                 LoopExit::ToggleToc => {
