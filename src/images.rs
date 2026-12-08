@@ -12,6 +12,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use anyhow::Result;
 use base64::Engine;
@@ -137,11 +138,12 @@ pub fn is_image_path(path: &Path) -> bool {
 /// whitespace). Inline images mixed with text are ignored for now.
 pub fn extract_images(markdown: &str, base_dir: &Path) -> Vec<ImageRef> {
     // OK: constant regex pattern — panics only if the literal pattern is malformed.
-    let re = Regex::new(r"(?m)^\s*!\[([^\]]*)\]\(([^)]+)\)\s*$").expect("valid regex");
+    static RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^\s*!\[([^\]]*)\]\(([^)]+)\)\s*$").expect("valid regex"));
     let mut refs = Vec::new();
 
     for (line_idx, line) in markdown.lines().enumerate() {
-        if let Some(caps) = re.captures(line) {
+        if let Some(caps) = RE.captures(line) {
             let alt = caps[1].to_string();
             let raw_path = &caps[2];
 
@@ -221,91 +223,22 @@ pub fn replace_images(
 
 // ── Image loading ─────────────────────────────────────────────────
 
-/// Load an image from disk, resize it to fit within `max_cols` terminal
-/// columns (preserving aspect ratio), and return PNG-encoded bytes along
-/// with the display dimensions in terminal cells.
-///
-/// Returns `None` if the image cannot be loaded.
-pub fn load_image(
-    path: &Path,
+/// Resize a decoded image to fit within `max_cols` (and optional `max_rows`)
+/// terminal cells, re-encode as PNG, and compute its cell dimensions.
+fn resize_and_encode_image(
+    img: &image::DynamicImage,
     max_cols: u16,
+    max_rows: Option<u16>,
     cell_w: u16,
     cell_h: u16,
+    source_path: Option<&Path>,
 ) -> Option<(Vec<u8>, u16, u16)> {
-    let img = match image::open(path) {
-        Ok(img) => img,
-        Err(e) => {
-            warn!(path = %path.display(), error = %e, "failed to load image");
-            return None;
-        }
-    };
-
     let (orig_w, orig_h) = img.dimensions();
     if orig_w == 0 || orig_h == 0 {
         return None;
     }
 
     // Maximum pixel width = max_cols * cell_width_px.
-    let max_px_w = u32::from(max_cols) * u32::from(cell_w);
-
-    // Scale down if wider than terminal, preserving aspect ratio.
-    let (target_w, target_h) = if orig_w > max_px_w {
-        let scale = f64::from(max_px_w) / f64::from(orig_w);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let h = (f64::from(orig_h) * scale).round() as u32;
-        (max_px_w, h.max(1))
-    } else {
-        (orig_w, orig_h)
-    };
-
-    let resized = img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3);
-
-    // Encode as PNG.
-    let mut png_bytes = Vec::new();
-    let mut cursor = std::io::Cursor::new(&mut png_bytes);
-    if let Err(e) = resized.write_to(&mut cursor, image::ImageFormat::Png) {
-        warn!(path = %path.display(), error = %e, "failed to encode image as PNG");
-        return None;
-    }
-
-    // Compute display dimensions in cells (clamped to u16 range).
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let display_cols = (f64::from(target_w) / f64::from(cell_w)).ceil() as u16;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let display_rows = (f64::from(target_h) / f64::from(cell_h)).ceil() as u16;
-
-    Some((png_bytes, display_cols, display_rows.max(1)))
-}
-
-/// Load an image from in-memory bytes (e.g. a PNG rendered by mmdc),
-/// resize it to fit within `max_cols` terminal columns and `max_rows`
-/// terminal rows (preserving aspect ratio), and return re-encoded PNG
-/// bytes along with display dimensions in terminal cells.
-///
-/// When `max_rows` is `None`, only the width constraint is applied.
-///
-/// Returns `None` if the bytes cannot be decoded as a valid image.
-pub fn load_image_from_bytes(
-    data: &[u8],
-    max_cols: u16,
-    max_rows: Option<u16>,
-    cell_w: u16,
-    cell_h: u16,
-) -> Option<(Vec<u8>, u16, u16)> {
-    let img = match image::load_from_memory(data) {
-        Ok(img) => img,
-        Err(e) => {
-            warn!(error = %e, "failed to load image from bytes");
-            return None;
-        }
-    };
-
-    let (orig_w, orig_h) = img.dimensions();
-    if orig_w == 0 || orig_h == 0 {
-        return None;
-    }
-
-    // Maximum pixel dimensions.
     let max_px_w = u32::from(max_cols) * u32::from(cell_w);
 
     // Scale down if wider than terminal, preserving aspect ratio.
@@ -332,11 +265,15 @@ pub fn load_image_from_bytes(
 
     let resized = img.resize_exact(target_w, target_h, image::imageops::FilterType::Lanczos3);
 
-    // Re-encode as PNG.
+    // Encode as PNG.
     let mut png_bytes = Vec::new();
     let mut cursor = std::io::Cursor::new(&mut png_bytes);
     if let Err(e) = resized.write_to(&mut cursor, image::ImageFormat::Png) {
-        warn!(error = %e, "failed to re-encode image as PNG");
+        if let Some(path) = source_path {
+            warn!(path = %path.display(), error = %e, "failed to encode image as PNG");
+        } else {
+            warn!(error = %e, "failed to re-encode image as PNG");
+        }
         return None;
     }
 
@@ -349,18 +286,65 @@ pub fn load_image_from_bytes(
     Some((png_bytes, display_cols, display_rows.max(1)))
 }
 
+/// Load an image from disk, resize it to fit within `max_cols` terminal
+/// columns (preserving aspect ratio), and return PNG-encoded bytes along
+/// with the display dimensions in terminal cells.
+///
+/// Returns `None` if the image cannot be loaded.
+pub fn load_image(
+    path: &Path,
+    max_cols: u16,
+    cell_w: u16,
+    cell_h: u16,
+) -> Option<(Vec<u8>, u16, u16)> {
+    let img = match image::open(path) {
+        Ok(img) => img,
+        Err(e) => {
+            warn!(path = %path.display(), error = %e, "failed to load image");
+            return None;
+        }
+    };
+    resize_and_encode_image(&img, max_cols, None, cell_w, cell_h, Some(path))
+}
+
+/// Load an image from in-memory bytes (e.g. a PNG rendered by mmdc),
+/// resize it to fit within `max_cols` terminal columns and `max_rows`
+/// terminal rows (preserving aspect ratio), and return re-encoded PNG
+/// bytes along with display dimensions in terminal cells.
+///
+/// When `max_rows` is `None`, only the width constraint is applied.
+///
+/// Returns `None` if the bytes cannot be decoded as a valid image.
+pub fn load_image_from_bytes(
+    data: &[u8],
+    max_cols: u16,
+    max_rows: Option<u16>,
+    cell_w: u16,
+    cell_h: u16,
+) -> Option<(Vec<u8>, u16, u16)> {
+    let img = match image::load_from_memory(data) {
+        Ok(img) => img,
+        Err(e) => {
+            warn!(error = %e, "failed to load image from bytes");
+            return None;
+        }
+    };
+    resize_and_encode_image(&img, max_cols, max_rows, cell_w, cell_h, None)
+}
+
 // ── Kitty graphics protocol ──────────────────────────────────────
 
-/// Write a Kitty graphics protocol image to `w` at the current cursor
-/// position. The image is displayed spanning `cols`x`rows` terminal cells.
+/// Transmit base64-encoded PNG data in Kitty graphics chunks.
 ///
-/// The caller is responsible for positioning the cursor before calling this.
-pub fn emit_kitty_image<W: Write>(w: &mut W, png_data: &[u8], cols: u16, rows: u16) -> Result<()> {
+/// `first_params` holds the comma-separated header key/value pairs for the
+/// initial chunk (excluding `,m={more}` which is appended automatically).
+/// Returns `Ok(false)` when `png_data` is empty and nothing was written.
+fn emit_kitty_chunks<W: Write>(w: &mut W, png_data: &[u8], first_params: &str) -> Result<bool> {
     let encoded = BASE64.encode(png_data);
     let bytes = encoded.as_bytes();
 
     if bytes.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
 
     let mut offset = 0;
@@ -372,13 +356,7 @@ pub fn emit_kitty_image<W: Write>(w: &mut W, png_data: &[u8], cols: u16, rows: u
         let more = i32::from(end < bytes.len());
 
         if first {
-            // First chunk carries all metadata.
-            // a=T  — transmit + display
-            // f=100 — PNG format
-            // q=2  — suppress terminal responses
-            // C=1  — do NOT move cursor after display
-            // c/r  — display size in cells
-            write!(w, "\x1b_Ga=T,f=100,q=2,C=1,c={cols},r={rows},m={more};")?;
+            write!(w, "\x1b_G{first_params},m={more};")?;
             first = false;
         } else {
             write!(w, "\x1b_Gm={more};")?;
@@ -390,6 +368,19 @@ pub fn emit_kitty_image<W: Write>(w: &mut W, png_data: &[u8], cols: u16, rows: u
         offset = end;
     }
 
+    Ok(true)
+}
+
+/// Write a Kitty graphics protocol image to `w` at the current cursor
+/// position. The image is displayed spanning `cols`x`rows` terminal cells.
+///
+/// The caller is responsible for positioning the cursor before calling this.
+pub fn emit_kitty_image<W: Write>(w: &mut W, png_data: &[u8], cols: u16, rows: u16) -> Result<()> {
+    // First chunk carries all metadata:
+    // a=T — transmit + display, f=100 — PNG format, q=2 — suppress responses,
+    // C=1 — do NOT move cursor after display, c/r — display size in cells.
+    let header = format!("a=T,f=100,q=2,C=1,c={cols},r={rows}");
+    emit_kitty_chunks(w, png_data, &header)?;
     Ok(())
 }
 
@@ -450,30 +441,9 @@ pub fn emit_kitty_unicode_placeholder<W: Write>(
     rows: u16,
 ) -> Result<Vec<String>> {
     // Step 1: Transmit image data (a=t, transmit only, do not display)
-    let encoded = BASE64.encode(png_data);
-    let bytes = encoded.as_bytes();
-
-    if bytes.is_empty() {
+    let header = format!("a=t,f=100,q=2,i={image_id}");
+    if !emit_kitty_chunks(w, png_data, &header)? {
         return Ok(Vec::new());
-    }
-
-    let mut offset = 0;
-    let mut first = true;
-
-    while offset < bytes.len() {
-        let end = (offset + CHUNK_SIZE).min(bytes.len());
-        let chunk = &bytes[offset..end];
-        let more = i32::from(end < bytes.len());
-
-        if first {
-            write!(w, "\x1b_Ga=t,f=100,q=2,i={image_id},m={more};")?;
-            first = false;
-        } else {
-            write!(w, "\x1b_Gm={more};")?;
-        }
-        w.write_all(chunk)?;
-        w.write_all(b"\x1b\\")?;
-        offset = end;
     }
 
     // Step 2: Create virtual placement (U=1)
@@ -540,8 +510,8 @@ fn quantize_to_palette(rgba: &[u8], width: u32, height: u32) -> (Vec<[u8; 3]>, V
     // Collect unique-ish colors by bucketing into a 5-5-5 color space.
     let mut histogram: std::collections::HashMap<u16, (u64, u64, u64, u64)> =
         std::collections::HashMap::new();
-    for chunk in rgba.chunks_exact(4) {
-        let (r, g, b, a) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+    for chunk in rgba.as_chunks::<4>().0 {
+        let [r, g, b, a] = *chunk;
         if a < 128 {
             continue; // skip transparent pixels
         }
@@ -582,8 +552,8 @@ fn quantize_to_palette(rgba: &[u8], width: u32, height: u32) -> (Vec<[u8; 3]>, V
 
     // Map each pixel to the nearest palette entry (by bucket key).
     let mut indices = vec![0u8; pixel_count];
-    for (i, chunk) in rgba.chunks_exact(4).enumerate() {
-        let (r, g, b, a) = (chunk[0], chunk[1], chunk[2], chunk[3]);
+    for (i, chunk) in rgba.as_chunks::<4>().0.iter().enumerate() {
+        let [r, g, b, a] = *chunk;
         if a < 128 {
             // Transparent → index 0 (background)
             indices[i] = 0;
@@ -889,7 +859,7 @@ mod tests {
             255, 255, 255, 255, // white
         ];
         let (palette, indices) = quantize_to_palette(&rgba, 2, 2);
-        assert!(!palette.is_empty());
+        assert_ne!(palette, [] as [[u8; 3]; 0]);
         assert!(palette.len() <= SIXEL_MAX_COLORS);
         assert_eq!(indices.len(), 4);
     }
@@ -902,7 +872,7 @@ mod tests {
             0, 0, 0, 0, // fully transparent
         ];
         let (palette, indices) = quantize_to_palette(&rgba, 2, 1);
-        assert!(!palette.is_empty());
+        assert_ne!(palette, [] as [[u8; 3]; 0]);
         assert_eq!(indices.len(), 2);
         // Transparent pixel maps to index 0.
         assert_eq!(indices[1], 0);

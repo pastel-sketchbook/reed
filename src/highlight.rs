@@ -66,24 +66,12 @@ fn theme_set() -> &'static ThemeSet {
 
 // ── Theme selection ──────────────────────────────────────────────
 
-/// Determine whether a `Color` represents a "light" background (luminance > 128).
-fn is_light_bg(color: Color) -> bool {
-    match color {
-        Color::Rgb { r, g, b } => {
-            let luminance = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
-            luminance > 128.0
-        }
-        // Color::Reset = transparent / terminal default — assume dark.
-        _ => false,
-    }
-}
-
 /// Pick a syntect theme name that complements the reed theme's background.
 fn syntect_theme_name(bg: Color) -> &'static str {
-    if is_light_bg(bg) {
-        "InspiredGitHub"
-    } else {
+    if crate::theme::is_dark_bg(bg) {
         "base16-ocean.dark"
+    } else {
+        "InspiredGitHub"
     }
 }
 
@@ -538,13 +526,13 @@ def bar():
         // Config / data file formats — check which syntect recognizes.
         let toml = lang_for_path(Path::new("config.toml"));
         let yaml = lang_for_path(Path::new("data.yaml"));
-        let yml = lang_for_path(Path::new("data.yml"));
+        let yaml_short = lang_for_path(Path::new("data.yml"));
         let json = lang_for_path(Path::new("data.json"));
         let xml = lang_for_path(Path::new("page.xml"));
         let svg = lang_for_path(Path::new("icon.svg"));
         // At least yaml, json, xml should be recognized by syntect defaults.
         assert!(yaml.is_some(), "yaml not recognized: {yaml:?}");
-        assert!(yml.is_some(), "yml not recognized: {yml:?}");
+        assert!(yaml_short.is_some(), "yml not recognized: {yaml_short:?}");
         assert!(json.is_some(), "json not recognized: {json:?}");
         assert!(xml.is_some(), "xml not recognized: {xml:?}");
         // toml and svg may not be in syntect's default set.
@@ -572,7 +560,7 @@ def bar():
         // But markdown has no syntect code_lang, so it would return false
         // unless .md is in a syntax set. Let's just verify the caller logic
         // is correct by checking that .md is not in EDITOR_PREFERRED_EXTS.
-        assert!(!EDITOR_PREFERRED_EXTS.iter().any(|e| *e == "md"));
+        assert!(!EDITOR_PREFERRED_EXTS.contains(&"md"));
         // No extension → false.
         assert!(!is_editor_preferred(Path::new("Makefile")));
     }

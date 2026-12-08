@@ -1145,7 +1145,23 @@ fn pandoc_to_markdown(path: &Path) -> Result<String> {
         let stderr = String::from_utf8_lossy(&output.stderr);
         bail!("pandoc failed: {stderr}");
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy_owned(output.stdout))
+}
+
+/// Emit PNG image bytes using the negotiated terminal graphics protocol.
+fn emit_image_for_protocol<W: std::io::Write>(
+    w: &mut W,
+    gfx: images::GraphicsProtocol,
+    png_data: &[u8],
+    cols: u16,
+    rows: u16,
+) -> Result<()> {
+    match gfx {
+        images::GraphicsProtocol::Kitty => images::emit_kitty_image(w, png_data, cols, rows),
+        images::GraphicsProtocol::Sixel => images::emit_sixel_image(w, png_data, cols, rows),
+        // Invariant: callers verify protocol != None before entering this path.
+        images::GraphicsProtocol::None => unreachable!(),
+    }
 }
 
 /// Open a binary file in `hexyl`.  Blocks until hexyl exits.
@@ -1197,16 +1213,7 @@ fn display_image(path: &Path, gfx: images::GraphicsProtocol) -> Result<()> {
     )?;
 
     // Emit the image.
-    match gfx {
-        images::GraphicsProtocol::Kitty => {
-            images::emit_kitty_image(&mut stdout, &png_data, display_cols, display_rows)?;
-        }
-        images::GraphicsProtocol::Sixel => {
-            images::emit_sixel_image(&mut stdout, &png_data, display_cols, display_rows)?;
-        }
-        // Invariant: the caller already verified protocol != None before entering this path.
-        images::GraphicsProtocol::None => unreachable!(),
-    }
+    emit_image_for_protocol(&mut stdout, gfx, &png_data, display_cols, display_rows)?;
 
     // Status line at the very bottom.
     let filename = path.file_name().map_or_else(
@@ -1281,16 +1288,7 @@ fn print_image(path: &Path, gfx: images::GraphicsProtocol) -> Result<()> {
         write!(stdout, "\x1b_Ga=d,d=A,q=2;\x1b\\")?;
     }
 
-    match gfx {
-        images::GraphicsProtocol::Kitty => {
-            images::emit_kitty_image(&mut stdout, &png_data, display_cols, display_rows)?;
-        }
-        images::GraphicsProtocol::Sixel => {
-            images::emit_sixel_image(&mut stdout, &png_data, display_cols, display_rows)?;
-        }
-        // Invariant: the caller already verified protocol != None before entering this path.
-        images::GraphicsProtocol::None => unreachable!(),
-    }
+    emit_image_for_protocol(&mut stdout, gfx, &png_data, display_cols, display_rows)?;
     writeln!(stdout)?;
     stdout.flush()?;
     Ok(())

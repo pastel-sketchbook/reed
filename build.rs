@@ -11,8 +11,7 @@ fn main() {
         let target_dir = PathBuf::from(&out_dir)
             .ancestors()
             .find(|p| p.join("build").is_dir())
-            .map(|p| p.join("build"))
-            .unwrap_or_default();
+            .map_or_default(|p| p.join("build"));
 
         if target_dir.is_dir() {
             // Search for the ghostty-install/lib directory.

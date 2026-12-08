@@ -114,7 +114,7 @@ pub fn extract_headings(markdown: &str) -> Vec<Heading> {
 /// `case_refs` are pre-extracted case citations for the precedent reference picker.
 #[allow(clippy::cast_possible_wrap, clippy::too_many_lines)]
 pub fn poll<'a>(
-    term: &mut Terminal<'a, 'a>,
+    term: &mut Terminal<'a>,
     _render: &mut RenderState<'a>,
     content_rows: u16,
     headings: &[Heading],
@@ -217,39 +217,47 @@ pub fn poll<'a>(
 
             // Scroll down
             (KeyCode::Down | KeyCode::Char('j'), _) => {
-                term.scroll_viewport(ScrollViewport::Delta(1));
+                term.scroll_viewport(ScrollViewport::Delta(1))
+                    .context("VT scroll viewport")?;
             }
 
             // Scroll up
             (KeyCode::Up | KeyCode::Char('k'), _) => {
-                term.scroll_viewport(ScrollViewport::Delta(-1));
+                term.scroll_viewport(ScrollViewport::Delta(-1))
+                    .context("VT scroll viewport")?;
             }
 
             // Page down (Space also pages down, like less/man)
             (KeyCode::PageDown | KeyCode::Char(' '), _)
             | (KeyCode::Char('f'), KeyModifiers::CONTROL) => {
-                term.scroll_viewport(ScrollViewport::Delta(content_rows as isize));
+                term.scroll_viewport(ScrollViewport::Delta(content_rows as isize))
+                    .context("VT scroll viewport")?;
             }
 
             // Page up
             (KeyCode::PageUp, _) | (KeyCode::Char('b'), KeyModifiers::CONTROL) => {
-                term.scroll_viewport(ScrollViewport::Delta(-(content_rows as isize)));
+                term.scroll_viewport(ScrollViewport::Delta(-(content_rows as isize)))
+                    .context("VT scroll viewport")?;
             }
 
             // Half-page down / up
             (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                term.scroll_viewport(ScrollViewport::Delta((content_rows / 2) as isize));
+                term.scroll_viewport(ScrollViewport::Delta((content_rows / 2) as isize))
+                    .context("VT scroll viewport")?;
             }
             (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
-                term.scroll_viewport(ScrollViewport::Delta(-((content_rows / 2) as isize)));
+                term.scroll_viewport(ScrollViewport::Delta(-((content_rows / 2) as isize)))
+                    .context("VT scroll viewport")?;
             }
 
             // Top / bottom
             (KeyCode::Char('g') | KeyCode::Home, _) => {
-                term.scroll_viewport(ScrollViewport::Top);
+                term.scroll_viewport(ScrollViewport::Top)
+                    .context("VT scroll viewport")?;
             }
             (KeyCode::Char('G') | KeyCode::End, _) => {
-                term.scroll_viewport(ScrollViewport::Bottom);
+                term.scroll_viewport(ScrollViewport::Bottom)
+                    .context("VT scroll viewport")?;
             }
 
             // Horizontal scroll
@@ -269,10 +277,12 @@ pub fn poll<'a>(
 
         Event::Mouse(mouse) => match mouse.kind {
             MouseEventKind::ScrollUp => {
-                term.scroll_viewport(ScrollViewport::Delta(-3));
+                term.scroll_viewport(ScrollViewport::Delta(-3))
+                    .context("VT scroll viewport")?;
             }
             MouseEventKind::ScrollDown => {
-                term.scroll_viewport(ScrollViewport::Delta(3));
+                term.scroll_viewport(ScrollViewport::Delta(3))
+                    .context("VT scroll viewport")?;
             }
             _ => {}
         },
@@ -387,30 +397,32 @@ pub fn search_prompt(
 ///
 /// Stays on the alternate screen so the markdown content remains visible
 /// behind fzf.  Uses `--height` + `--border` so fzf appears as a compact
-/// overlay at the bottom of the terminal.
-/// Returns `None` if the user cancelled (Esc / Ctrl-C) or fzf is not installed.
-fn fzf_heading_picker(headings: &[Heading]) -> Result<Option<usize>> {
-    if headings.is_empty() {
-        return Ok(None);
-    }
-
-    // Check if fzf is available.
-    if Command::new("fzf")
+/// Return `true` if `fzf` is available on `PATH`.
+fn is_fzf_available() -> bool {
+    let ok = Command::new("fzf")
         .arg("--version")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
-        .is_err()
-    {
+        .is_ok();
+    if !ok {
         debug!("fzf not found on PATH");
-        return Ok(None);
     }
+    ok
+}
 
-    // Build the input: each line is "line_number:indent heading_text".
-    let mut input = String::new();
-    for h in headings {
-        let indent = "  ".repeat((h.level as usize).saturating_sub(1));
-        let _ = writeln!(input, "{}:{indent}{}", h.line, h.text);
+/// Run `fzf` as a centered overlay over the alternate screen, feed `input` on
+/// stdin, and return the first `delimiter`-separated field of the selected
+/// line (or `None` if cancelled / fzf unavailable).
+fn run_fzf_overlay(
+    input: &str,
+    prompt: &str,
+    delimiter: &str,
+    border_label: &str,
+    context_msg: &'static str,
+) -> Result<Option<String>> {
+    if !is_fzf_available() {
+        return Ok(None);
     }
 
     // Stay on alternate screen — only disable raw mode so fzf can handle
@@ -423,55 +435,50 @@ fn fzf_heading_picker(headings: &[Heading]) -> Result<Option<usize>> {
     let center_row = term_rows * 30 / 100;
     execute!(stdout, cursor::MoveTo(0, center_row), cursor::Show)?;
 
-    // Run fzf as a centered overlay.
-    let result = (|| -> Result<Option<usize>> {
+    let result = (|| -> Result<Option<String>> {
         let mut child = Command::new("fzf")
             .arg("--ansi")
             .arg("--no-multi")
             .arg("--prompt")
-            .arg("Heading> ")
+            .arg(prompt)
             .arg("--delimiter")
-            .arg(":")
+            .arg(delimiter)
             .arg("--with-nth")
-            .arg("2..") // display only the heading text (not the line number)
+            .arg("2..") // display label, not hidden key
             .arg("--preview-window")
-            .arg("hidden") // no preview pane
+            .arg("hidden")
             .arg("--height")
-            .arg("~40%") // compact overlay — shrinks to fit
+            .arg("~40%")
             .arg("--layout")
-            .arg("reverse") // prompt at top, items below
+            .arg("reverse")
             .arg("--border")
             .arg("rounded")
             .arg("--border-label")
-            .arg(" Headings ")
+            .arg(border_label)
             .arg("--color")
-            .arg("bg:-1") // transparent background — terminal default shows through
+            .arg("bg:-1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit()) // fzf draws its UI on stderr
+            .stderr(Stdio::inherit())
             .spawn()
-            .context("failed to launch fzf for heading picker")?;
+            .context(context_msg)?;
 
-        // Write headings to fzf's stdin.
         if let Some(mut stdin) = child.stdin.take() {
             stdin.write_all(input.as_bytes())?;
-            // stdin drops here, signalling EOF to fzf.
         }
 
         let output = child.wait_with_output()?;
         if !output.status.success() {
-            return Ok(None); // user cancelled
+            return Ok(None);
         }
 
-        // Parse the selected line: "line_number:heading_text\n"
         let selected = String::from_utf8_lossy(&output.stdout);
-        let line_num = selected
+        let key = selected
             .trim()
-            .split(':')
+            .split(delimiter)
             .next()
-            .and_then(|s| s.parse::<usize>().ok());
-
-        Ok(line_num)
+            .map(ToString::to_string);
+        Ok(key)
     })();
 
     // Restore raw mode + hide cursor.  Clear screen so the outer loop
@@ -485,6 +492,30 @@ fn fzf_heading_picker(headings: &[Heading]) -> Result<Option<usize>> {
     terminal::enable_raw_mode()?;
 
     result
+}
+
+/// overlay at the bottom of the terminal.
+/// Returns `None` if the user cancelled (Esc / Ctrl-C) or fzf is not installed.
+fn fzf_heading_picker(headings: &[Heading]) -> Result<Option<usize>> {
+    if headings.is_empty() {
+        return Ok(None);
+    }
+
+    // Build the input: each line is "line_number:indent heading_text".
+    let mut input = String::new();
+    for h in headings {
+        let indent = "  ".repeat((h.level as usize).saturating_sub(1));
+        let _ = writeln!(input, "{}:{indent}{}", h.line, h.text);
+    }
+
+    let selected = run_fzf_overlay(
+        &input,
+        "Heading> ",
+        ":",
+        " Headings ",
+        "failed to launch fzf for heading picker",
+    )?;
+    Ok(selected.and_then(|s| s.parse::<usize>().ok()))
 }
 
 // ── Link extraction & picker ─────────────────────────────────────
@@ -553,82 +584,19 @@ pub fn fzf_link_picker(links: &[Link]) -> Result<bool> {
         return Ok(false);
     }
 
-    // Check if fzf is available.
-    if Command::new("fzf")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-    {
-        debug!("fzf not found on PATH");
-        return Ok(false);
-    }
-
     // Build the input: each line is "url\ttext".
     let mut input = String::new();
     for link in links {
         let _ = writeln!(input, "{}\t{}", link.url, link.text);
     }
 
-    let mut stdout = std::io::stdout();
-    terminal::disable_raw_mode()?;
-    execute!(stdout, DisableMouseCapture)?;
-    let (_, term_rows) = terminal::size().unwrap_or((80, 24));
-    let center_row = term_rows * 30 / 100;
-    execute!(stdout, cursor::MoveTo(0, center_row), cursor::Show)?;
-
-    let result = (|| -> Result<Option<String>> {
-        let mut child = Command::new("fzf")
-            .arg("--ansi")
-            .arg("--no-multi")
-            .arg("--prompt")
-            .arg("Link> ")
-            .arg("--delimiter")
-            .arg("\t")
-            .arg("--with-nth")
-            .arg("2..") // display text, not URL
-            .arg("--preview-window")
-            .arg("hidden")
-            .arg("--height")
-            .arg("~40%")
-            .arg("--layout")
-            .arg("reverse")
-            .arg("--border")
-            .arg("rounded")
-            .arg("--border-label")
-            .arg(" Links ")
-            .arg("--color")
-            .arg("bg:-1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("failed to launch fzf for link picker")?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input.as_bytes())?;
-        }
-
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-
-        let selected = String::from_utf8_lossy(&output.stdout);
-        let url = selected.trim().split('\t').next().map(ToString::to_string);
-        Ok(url)
-    })();
-
-    execute!(
-        stdout,
-        cursor::Hide,
-        terminal::Clear(terminal::ClearType::All),
-        EnableMouseCapture
-    )?;
-    terminal::enable_raw_mode()?;
-
-    match result? {
+    match run_fzf_overlay(
+        &input,
+        "Link> ",
+        "\t",
+        " Links ",
+        "failed to launch fzf for link picker",
+    )? {
         Some(url) => {
             open_url(&url)?;
             Ok(true)
@@ -726,18 +694,6 @@ pub fn fzf_code_block_picker(blocks: &[CodeBlock]) -> Result<bool> {
         return Ok(false);
     }
 
-    // Check if fzf is available.
-    if Command::new("fzf")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-    {
-        debug!("fzf not found on PATH");
-        return Ok(false);
-    }
-
     // Build the input: each line is "index\tlang: first_line_preview".
     let mut input = String::new();
     for (i, block) in blocks.iter().enumerate() {
@@ -746,14 +702,15 @@ pub fn fzf_code_block_picker(blocks: &[CodeBlock]) -> Result<bool> {
         } else {
             &block.lang
         };
-        // First non-empty line as preview, truncated.
+        // First non-empty line as preview, char-safe truncation.
         let preview = block
             .content
             .lines()
             .find(|l| !l.trim().is_empty())
             .unwrap_or("(empty)");
-        let preview_trunc = if preview.len() > 60 {
-            format!("{}...", &preview[..57])
+        let preview_trunc = if preview.chars().count() > 60 {
+            let truncated: String = preview.chars().take(57).collect();
+            format!("{truncated}...")
         } else {
             preview.to_string()
         };
@@ -764,68 +721,16 @@ pub fn fzf_code_block_picker(blocks: &[CodeBlock]) -> Result<bool> {
         );
     }
 
-    let mut stdout = std::io::stdout();
-    terminal::disable_raw_mode()?;
-    execute!(stdout, DisableMouseCapture)?;
-    let (_, term_rows) = terminal::size().unwrap_or((80, 24));
-    let center_row = term_rows * 30 / 100;
-    execute!(stdout, cursor::MoveTo(0, center_row), cursor::Show)?;
+    let idx = run_fzf_overlay(
+        &input,
+        "Copy block> ",
+        "\t",
+        " Code Blocks ",
+        "failed to launch fzf for code block picker",
+    )?
+    .and_then(|s| s.parse::<usize>().ok());
 
-    let result = (|| -> Result<Option<usize>> {
-        let mut child = Command::new("fzf")
-            .arg("--ansi")
-            .arg("--no-multi")
-            .arg("--prompt")
-            .arg("Copy block> ")
-            .arg("--delimiter")
-            .arg("\t")
-            .arg("--with-nth")
-            .arg("2..") // display label, not index
-            .arg("--preview-window")
-            .arg("hidden")
-            .arg("--height")
-            .arg("~40%")
-            .arg("--layout")
-            .arg("reverse")
-            .arg("--border")
-            .arg("rounded")
-            .arg("--border-label")
-            .arg(" Code Blocks ")
-            .arg("--color")
-            .arg("bg:-1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("failed to launch fzf for code block picker")?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input.as_bytes())?;
-        }
-
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            return Ok(None);
-        }
-
-        let selected = String::from_utf8_lossy(&output.stdout);
-        let idx = selected
-            .trim()
-            .split('\t')
-            .next()
-            .and_then(|s| s.parse::<usize>().ok());
-        Ok(idx)
-    })();
-
-    execute!(
-        stdout,
-        cursor::Hide,
-        terminal::Clear(terminal::ClearType::All),
-        EnableMouseCapture
-    )?;
-    terminal::enable_raw_mode()?;
-
-    match result? {
+    match idx {
         Some(idx) if idx < blocks.len() => {
             copy_to_clipboard(&blocks[idx].content)?;
             debug!(block = idx, "copied code block to clipboard");
@@ -956,7 +861,7 @@ fn zmd_get_content(zmd_root: &std::path::Path, uri: &str) -> Option<String> {
     if !output.status.success() {
         return None;
     }
-    let content = String::from_utf8_lossy(&output.stdout).into_owned();
+    let content = String::from_utf8_lossy_owned(output.stdout);
     if content.is_empty() {
         None
     } else {
@@ -980,15 +885,7 @@ fn fzf_zmd_picker(
     zmd_root: &std::path::Path,
     in_alternate_screen: bool,
 ) -> Result<Option<std::path::PathBuf>> {
-    // Check if fzf is available.
-    if Command::new("fzf")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-    {
-        debug!("fzf not found on PATH");
+    if !is_fzf_available() {
         return Ok(None);
     }
 
@@ -1294,62 +1191,54 @@ pub fn extract_case_citations(markdown: &str) -> Vec<CaseRef> {
     let mut refs = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    // ── 1. Parse the 참조판례 section ────────────────────────────
-    if let Some(section) = extract_section_text(markdown, "참조판례") {
-        for cap in STRUCTURED.captures_iter(section) {
+    let push_structured = |text: &str,
+                           source: &'static str,
+                           refs: &mut Vec<CaseRef>,
+                           seen: &mut std::collections::HashSet<String>| {
+        for cap in STRUCTURED.captures_iter(text) {
             let num = cap[3].to_string();
             if seen.insert(num.clone()) {
                 refs.push(CaseRef {
                     court: cap[1].to_string(),
                     case_number: num,
                     ruling_date: Some(cap[2].to_string()),
-                    source: "참조판례",
+                    source,
                 });
             }
         }
-        // Also pick up any bare case numbers in the section that the structured
-        // regex might miss (e.g. abbreviated second entries like "2001다55499, 55505").
-        for m in CASE_NUM.find_iter(section) {
+    };
+
+    let push_bare = |text: &str,
+                     source: &'static str,
+                     refs: &mut Vec<CaseRef>,
+                     seen: &mut std::collections::HashSet<String>| {
+        for m in CASE_NUM.find_iter(text) {
             let num = m.as_str().to_string();
             if seen.insert(num.clone()) {
                 refs.push(CaseRef {
                     court: String::new(),
                     case_number: num,
                     ruling_date: None,
-                    source: "참조판례",
+                    source,
                 });
             }
         }
+    };
+
+    // ── 1. Parse the 참조판례 section ────────────────────────────
+    if let Some(section) = extract_section_text(markdown, "참조판례") {
+        push_structured(section, "참조판례", &mut refs, &mut seen);
+        // Also pick up any bare case numbers in the section that the structured
+        // regex might miss (e.g. abbreviated second entries like "2001다55499, 55505").
+        push_bare(section, "참조판례", &mut refs, &mut seen);
     }
 
     // ── 2. Scan the full document body for in-text citations ─────
-    // Look for full structured citations anywhere in the body.
-    for cap in STRUCTURED.captures_iter(markdown) {
-        let num = cap[3].to_string();
-        if seen.insert(num.clone()) {
-            refs.push(CaseRef {
-                court: cap[1].to_string(),
-                case_number: num,
-                ruling_date: Some(cap[2].to_string()),
-                source: "본문",
-            });
-        }
-    }
+    push_structured(markdown, "본문", &mut refs, &mut seen);
 
     // ── 3. Scan for bare case numbers inside parenthetical "참조" blocks ──
     for paren in PAREN_REF.captures_iter(markdown) {
-        let content = &paren[1];
-        for m in CASE_NUM.find_iter(content) {
-            let num = m.as_str().to_string();
-            if seen.insert(num.clone()) {
-                refs.push(CaseRef {
-                    court: String::new(),
-                    case_number: num,
-                    ruling_date: None,
-                    source: "본문",
-                });
-            }
-        }
+        push_bare(&paren[1], "본문", &mut refs, &mut seen);
     }
 
     refs
@@ -1409,18 +1298,6 @@ fn fzf_case_ref_picker(
         return Ok(None);
     }
 
-    // Check if fzf is available.
-    if Command::new("fzf")
-        .arg("--version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_err()
-    {
-        debug!("fzf not found on PATH");
-        return Ok(None);
-    }
-
     // Build the input: each line is "case_number\tdisplay_label".
     let mut input = String::new();
     for cr in case_refs {
@@ -1439,64 +1316,13 @@ fn fzf_case_ref_picker(
         let _ = writeln!(input, "{}\t[{source_tag}] {label}", cr.case_number);
     }
 
-    let mut stdout = std::io::stdout();
-    terminal::disable_raw_mode()?;
-    execute!(stdout, DisableMouseCapture)?;
-    let (_, term_rows) = terminal::size().unwrap_or((80, 24));
-    let center_row = term_rows * 30 / 100;
-    execute!(stdout, cursor::MoveTo(0, center_row), cursor::Show)?;
-
-    let result = (|| -> Result<Option<String>> {
-        let mut child = Command::new("fzf")
-            .arg("--ansi")
-            .arg("--no-multi")
-            .arg("--prompt")
-            .arg("참조판례> ")
-            .arg("--delimiter")
-            .arg("\t")
-            .arg("--with-nth")
-            .arg("2..") // display label, not raw case number
-            .arg("--preview-window")
-            .arg("hidden")
-            .arg("--height")
-            .arg("~40%")
-            .arg("--layout")
-            .arg("reverse")
-            .arg("--border")
-            .arg("rounded")
-            .arg("--border-label")
-            .arg(" Referenced Precedents ")
-            .arg("--color")
-            .arg("bg:-1")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("failed to launch fzf for case ref picker")?;
-
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input.as_bytes())?;
-        }
-
-        let output = child.wait_with_output()?;
-        if !output.status.success() {
-            return Ok(None); // user cancelled
-        }
-
-        let selected = String::from_utf8_lossy(&output.stdout);
-        let case_number = selected.trim().split('\t').next().map(ToString::to_string);
-        Ok(case_number)
-    })();
-
-    execute!(
-        stdout,
-        cursor::Hide,
-        terminal::Clear(terminal::ClearType::All),
-        EnableMouseCapture
-    )?;
-    terminal::enable_raw_mode()?;
-
-    match result? {
+    match run_fzf_overlay(
+        &input,
+        "참조판례> ",
+        "\t",
+        " Referenced Precedents ",
+        "failed to launch fzf for case ref picker",
+    )? {
         Some(case_number) if !case_number.is_empty() => {
             // Resolve case_number → physical file path via zmd collections.
             resolve_case_to_file(&case_number, zmd_root)
@@ -1778,7 +1604,7 @@ mod tests {
     fn extract_case_refs_no_section() {
         let md = "## 판시사항\n\nSome text.\n\n## 판례내용\n\nBody text with no citations.";
         let refs = extract_case_citations(md);
-        assert!(refs.is_empty());
+        assert_eq!(refs, [] as [CaseRef; 0]);
     }
 
     #[test]

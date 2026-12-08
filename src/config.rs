@@ -158,6 +158,6 @@ mod tests {
     #[test]
     fn load_preferences_returns_default_when_no_file() {
         let prefs = load_preferences();
-        assert!(!prefs.theme.is_empty());
+        assert_ne!(prefs.theme, "");
     }
 }

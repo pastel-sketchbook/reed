@@ -15,6 +15,20 @@ use serde::Deserialize;
 use termimad::MadSkin;
 use tracing::warn;
 
+/// Return `true` if `color` should be treated as a dark background (BT.601
+/// luminance <= 128).  `Color::Reset` (transparent / terminal default) is
+/// assumed dark.
+#[must_use]
+pub fn is_dark_bg(color: Color) -> bool {
+    match color {
+        Color::Rgb { r, g, b } => {
+            let luminance = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
+            luminance <= 128.0
+        }
+        _ => true,
+    }
+}
+
 /// Semantic color theme for the markdown TUI.
 ///
 /// Each field maps to a UI purpose so rendering code never references raw colors.

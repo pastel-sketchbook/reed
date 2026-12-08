@@ -9,12 +9,12 @@
 //!    document can only be scrolled up partway (see
 //!    `store_at_default_bytes`).
 //! 2. `viewer.rs` therefore removes the byte cap via
-//!    `set_scrollback_max_bytes(None)`; memory stays bounded by the
+//!    `set_scrollback_max_bytes(Some(usize::MAX))`; memory stays bounded by the
 //!    configured line limit (`--max-scrollback`).
 //!
 //! Test 1 mirrors exactly the configuration `viewer.rs` applies; if the
 //! viewer ever opens documents that cannot be scrolled to the top again,
-//! check that `set_scrollback_max_bytes(None)` is still called there.
+//! check that `set_scrollback_max_bytes(Some(usize::MAX))` is still called there.
 
 use libghostty_vt::Terminal;
 use libghostty_vt::terminal::ScrollViewport;
@@ -27,21 +27,26 @@ const DOC_LINES: usize = 3_000;
 const DOC_TOTAL: u64 = DOC_LINES as u64 + 1;
 
 /// Feed a `DOC_LINES`-row document into the terminal, applying the same
+fn write_doc_lines(term: &mut Terminal<'_>) {
+    use std::fmt::Write as _;
+
+    let mut text = String::with_capacity(DOC_LINES * 8);
+    for i in 0..DOC_LINES {
+        let _ = write!(text, "L{i:04}\r\n");
+    }
+    term.vt_write(text.as_bytes());
+}
+
 /// limits `viewer::run` applies. Returns the terminal.
-fn build_viewer_like() -> anyhow::Result<Terminal<'static, 'static>> {
+fn build_viewer_like() -> anyhow::Result<Terminal<'static>> {
     let mut term = Terminal::new(COLS, ROWS)?;
     // Same configuration as viewer.rs:
     term.set_scrollback_max_lines(Some(300_000))
         .expect("set line limit");
-    term.set_scrollback_max_bytes(None)
+    term.set_scrollback_max_bytes(Some(usize::MAX))
         .expect("remove byte limit");
 
-    let mut text = String::with_capacity(DOC_LINES * 8);
-    for i in 0..DOC_LINES {
-        use std::fmt::Write as _;
-        let _ = write!(text, "L{i:04}\r\n");
-    }
-    term.vt_write(text.as_bytes());
+    write_doc_lines(&mut term);
     Ok(term)
 }
 
@@ -65,7 +70,8 @@ fn full_document_scrollable_after_open() -> anyhow::Result<()> {
     // walk all the way back to the top of the document.
     let mut steps = 0usize;
     loop {
-        term.scroll_viewport(ScrollViewport::Delta(-1));
+        term.scroll_viewport(ScrollViewport::Delta(-1))
+            .expect("scroll viewport");
         steps += 1;
         if term.scrollbar()?.offset == 0 || steps > DOC_LINES + 5 {
             break;
@@ -84,12 +90,7 @@ fn store_at_default_bytes() -> anyhow::Result<()> {
     let mut term = Terminal::new(COLS, ROWS)?;
     term.set_scrollback_max_lines(Some(300_000))
         .expect("set line limit");
-    let mut text = String::with_capacity(DOC_LINES * 8);
-    for i in 0..DOC_LINES {
-        use std::fmt::Write as _;
-        let _ = write!(text, "L{i:04}\r\n");
-    }
-    term.vt_write(text.as_bytes());
+    write_doc_lines(&mut term);
 
     let sb = term.scrollbar()?;
     assert!(

@@ -278,14 +278,12 @@ pub fn preview(
     // Build a list of case-insensitive search terms for highlighting.
     // Split the query into whitespace-separated words so each word is
     // highlighted independently (like DuckDuckGo).
-    let hl_terms: Vec<String> = highlight_query
-        .map(|q| {
-            q.split_whitespace()
-                .filter(|w| !w.is_empty())
-                .map(str::to_lowercase)
-                .collect()
-        })
-        .unwrap_or_default();
+    let hl_terms: Vec<String> = highlight_query.map_or_default(|q| {
+        q.split_whitespace()
+            .filter(|w| !w.is_empty())
+            .map(str::to_lowercase)
+            .collect()
+    });
 
     // Output all lines — fzf handles scrolling internally.
     let lines: Vec<&str> = rendered.lines().collect();
@@ -370,6 +368,15 @@ pub fn preview(
     Ok(())
 }
 
+/// Advance past an ANSI CSI escape sequence (`ESC [` ... final byte `0x40..=0x7E`).
+fn skip_csi_sequence(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 2;
+    while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
+        i += 1;
+    }
+    if i < bytes.len() { i + 1 } else { i }
+}
+
 /// Highlight occurrences of search terms in an ANSI-encoded line.
 ///
 /// Walks the line character-by-character, skipping ANSI escape sequences,
@@ -384,28 +391,17 @@ fn highlight_ansi_line(line: &str, terms: &[String]) -> String {
         return line.to_string();
     }
 
-    // First, extract the visible (non-ANSI) text and build a mapping from
-    // visible-char index → byte position in the original string.
+    // First, extract the visible (non-ANSI) text.
     let mut visible = String::new();
-    let mut vis_to_byte: Vec<usize> = Vec::new(); // vis_to_byte[vis_idx] = byte start in `line`
     let bytes = line.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'\x1b' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
             // Skip CSI sequence: ESC [ ... final_byte (0x40–0x7E).
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1; // skip final byte
-            }
+            i = skip_csi_sequence(bytes, i);
         } else {
             // Visible character — may be multi-byte UTF-8.
-            let ch_start = i;
-            // Decode one UTF-8 char.
             if let Some(ch) = line[i..].chars().next() {
-                vis_to_byte.push(ch_start);
                 visible.push(ch);
                 i += ch.len_utf8();
             } else {
@@ -466,13 +462,7 @@ fn highlight_ansi_line(line: &str, terms: &[String]) -> String {
         if bytes[i] == b'\x1b' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
             // Copy the entire ANSI escape sequence as-is.
             let seq_start = i;
-            i += 2;
-            while i < bytes.len() && !(0x40..=0x7E).contains(&bytes[i]) {
-                i += 1;
-            }
-            if i < bytes.len() {
-                i += 1;
-            }
+            i = skip_csi_sequence(bytes, i);
             result.push_str(&line[seq_start..i]);
         } else {
             // Visible character.
@@ -1038,7 +1028,9 @@ pub fn run(
             // before the configured line limit and long documents can
             // only be scrolled partway up. The line limit (`--max-scrollback`)
             // remains the user-facing bound on memory.
-            term.set_scrollback_max_bytes(None)
+            // `None` would restore the 10 KiB default, so pass the
+            // wrapper's "unlimited" sentinel explicitly.
+            term.set_scrollback_max_bytes(Some(usize::MAX))
                 .context("failed to remove scrollback byte limit")?;
             term.vt_write(ansi_text.as_bytes());
 
@@ -1051,12 +1043,14 @@ pub fn run(
             // so we must first scroll to Top before applying a forward delta.
             if let Some(line) = goto_line.take() {
                 use libghostty_vt::terminal::ScrollViewport;
-                term.scroll_viewport(ScrollViewport::Top);
+                term.scroll_viewport(ScrollViewport::Top)
+                    .context("VT scroll viewport")?;
                 #[allow(clippy::cast_possible_wrap)]
                 // Clamp to isize::MAX to prevent sign-flip on extremely large line numbers.
                 let delta = line.saturating_sub(1).min(isize::MAX as usize) as isize;
                 if delta > 0 {
-                    term.scroll_viewport(ScrollViewport::Delta(delta));
+                    term.scroll_viewport(ScrollViewport::Delta(delta))
+                        .context("VT scroll viewport")?;
                 }
             }
 
@@ -1545,7 +1539,7 @@ fn persist_theme(theme_index: usize) {
 
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn run_inner_loop<'a>(
-    term: &mut Terminal<'a, 'a>,
+    term: &mut Terminal<'a>,
     render_state: &mut RenderState<'a>,
     row_it: &mut RowIterator<'a>,
     cell_it: &mut CellIterator<'a>,
@@ -1617,6 +1611,22 @@ fn run_inner_loop<'a>(
             let mut row_iter = row_it.update(&snapshot).context("VT row iterator update")?;
             let mut screen_row: u16 = 0;
 
+            let draw_row_prefix = |stdout: &mut io::Stdout, screen_row: u16| -> Result<()> {
+                queue!(stdout, cursor::MoveTo(0, screen_row + content_y))?;
+                if toc_width > 0 {
+                    draw_toc_cell(
+                        stdout,
+                        headings,
+                        usize::from(screen_row),
+                        usize::from(toc_width),
+                        usize::from(content_rows),
+                        current_heading_idx,
+                        theme,
+                    )?;
+                }
+                Ok(())
+            };
+
             while let Some(row) = row_iter.next() {
                 if screen_row >= content_rows {
                     break;
@@ -1639,20 +1649,7 @@ fn run_inner_loop<'a>(
                 };
 
                 // Content starts at terminal row 1 (after header), or 0 in zen mode.
-                queue!(stdout, cursor::MoveTo(0, screen_row + content_y))?;
-
-                // ── TOC sidebar column (if visible) ──────────────
-                if toc_width > 0 {
-                    draw_toc_cell(
-                        stdout,
-                        headings,
-                        usize::from(screen_row),
-                        usize::from(toc_width),
-                        usize::from(content_rows),
-                        current_heading_idx,
-                        theme,
-                    )?;
-                }
+                draw_row_prefix(stdout, screen_row)?;
 
                 // Left padding.
                 queue!(
@@ -1771,19 +1768,7 @@ fn run_inner_loop<'a>(
 
             // Fill any remaining content rows with theme background.
             while screen_row < content_rows {
-                queue!(stdout, cursor::MoveTo(0, screen_row + content_y))?;
-                // Draw TOC column on empty rows too.
-                if toc_width > 0 {
-                    draw_toc_cell(
-                        stdout,
-                        headings,
-                        usize::from(screen_row),
-                        usize::from(toc_width),
-                        usize::from(content_rows),
-                        current_heading_idx,
-                        theme,
-                    )?;
-                }
+                draw_row_prefix(stdout, screen_row)?;
                 queue!(
                     stdout,
                     SetForegroundColor(theme.fg),
@@ -1916,7 +1901,7 @@ fn run_inner_loop<'a>(
 #[allow(clippy::too_many_arguments)]
 fn emit_visible_images(
     stdout: &mut io::Stdout,
-    term: &Terminal<'_, '_>,
+    term: &Terminal<'_>,
     placements: &[ImagePlacement],
     content_rows: u16,
     content_y: u16,
@@ -2553,7 +2538,7 @@ fn wait_for_resize_or_quit() -> Result<Option<(u16, u16)>> {
     }
 }
 
-fn rgb_to_color(rgb: libghostty_vt::style::RgbColor) -> Color {
+fn rgb_to_color(rgb: libghostty_vt::color::Rgb) -> Color {
     Color::Rgb {
         r: rgb.r,
         g: rgb.g,
@@ -3606,14 +3591,16 @@ End.\n";
     }
 
     /// Verify that placeholder lines (marker + ZWSP filler) survive the
-    /// full join_paragraphs → termimad pipeline with the correct count.
+    /// full `join_paragraphs` → termimad pipeline with the correct count.
     #[test]
     fn placeholder_rows_survive_termimad() {
-        for placeholder_count in [1, 3, 5, 10, 20] {
+        use std::fmt::Write as _;
+
+        for placeholder_count in [1u16, 3, 5, 10, 20] {
             // Simulate placeholder rows (1 marker + N-1 ZWSP filler) between
             // a heading and a paragraph.
             let mut md = String::from("# Title\n\n");
-            md.push_str(&format!("{IMG_MARKER}0\n"));
+            let _ = writeln!(md, "{IMG_MARKER}0");
             for _ in 1..placeholder_count {
                 md.push_str("\u{200B}\n");
             }
@@ -3628,7 +3615,7 @@ End.\n";
                 png_data: vec![],
                 content_row: 0,
                 cols: 10,
-                rows: placeholder_count as u16,
+                rows: placeholder_count,
                 alt: "test".to_string(),
             }];
             let cleaned = map_placements_to_vt_rows(&ansi, &mut placements);
@@ -3641,6 +3628,7 @@ End.\n";
                 .expect("should find 'Some text after'");
 
             let actual_reserved = text_row - marker_row;
+            let expected = usize::from(placeholder_count);
 
             eprintln!(
                 "placeholder_count={placeholder_count}: marker_row={marker_row}, \
@@ -3648,10 +3636,10 @@ End.\n";
             );
 
             assert!(
-                actual_reserved >= placeholder_count,
+                actual_reserved >= expected,
                 "placeholder_count={placeholder_count}: only {actual_reserved} rows reserved, \
                  image would overlap text by {} rows",
-                placeholder_count - actual_reserved
+                expected - actual_reserved
             );
         }
     }

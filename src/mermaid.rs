@@ -210,7 +210,11 @@ pub fn extract_mermaid_blocks(markdown: &str) -> Vec<MermaidBlock> {
 ///
 /// Returns `"dark"` for dark backgrounds and `"default"` (light) for light ones.
 pub fn mermaid_theme_for(bg: Color) -> &'static str {
-    if is_dark_bg(bg) { "dark" } else { "default" }
+    if crate::theme::is_dark_bg(bg) {
+        "dark"
+    } else {
+        "default"
+    }
 }
 
 /// Determine the **mmdz** theme to use based on background brightness.
@@ -219,22 +223,10 @@ pub fn mermaid_theme_for(bg: Color) -> &'static str {
 /// light ones.  mmdz theme names differ from mmdc: the dark variant is
 /// called "default" and the light variant is "default-light".
 fn mmdz_theme_for(bg: Color) -> &'static str {
-    if is_dark_bg(bg) {
+    if crate::theme::is_dark_bg(bg) {
         "default"
     } else {
         "default-light"
-    }
-}
-
-/// Returns `true` if `bg` should be treated as a dark background.
-fn is_dark_bg(bg: Color) -> bool {
-    match bg {
-        Color::Rgb { r, g, b } => {
-            let luminance = 0.299 * f64::from(r) + 0.587 * f64::from(g) + 0.114 * f64::from(b);
-            luminance < 128.0
-        }
-        // Color::Reset means transparent / terminal default — assume dark.
-        _ => true,
     }
 }
 
@@ -565,7 +557,7 @@ mod tests {
     fn is_dark_bg_consistent_with_themes() {
         // Dark backgrounds: is_dark_bg=true → mmdc "dark", mmdz "default"
         let dark = Color::Rgb { r: 0, g: 0, b: 0 };
-        assert!(is_dark_bg(dark));
+        assert!(crate::theme::is_dark_bg(dark));
         assert_eq!(mermaid_theme_for(dark), "dark");
         assert_eq!(mmdz_theme_for(dark), "default");
 
@@ -575,7 +567,7 @@ mod tests {
             g: 255,
             b: 255,
         };
-        assert!(!is_dark_bg(light));
+        assert!(!crate::theme::is_dark_bg(light));
         assert_eq!(mermaid_theme_for(light), "default");
         assert_eq!(mmdz_theme_for(light), "default-light");
     }
